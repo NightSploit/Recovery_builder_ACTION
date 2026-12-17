@@ -1,0 +1,195 @@
+name: Build Recovery
+
+# Manual trigger only. Every build is parametrized through workflow_dispatch inputs.
+# Place this file at .github/workflows/build-recovery.yml
+on:
+  workflow_dispatch:
+    inputs:
+      recovery:
+        description: Recovery project
+        type: choice
+        required: true
+        options: [twrp, ofox, pbrp, shrp, aera]
+      manifest_branch:
+        description: "Manifest branch (twrp: twrp-12.1 | ofox: 12.1 | pbrp: android-12.1 | shrp: see git ls-remote)"
+        type: string
+        required: true
+      manifest_url:
+        description: "Manifest/sync URL override (required for aera, optional for the others)"
+        type: string
+        required: false
+        default: ""
+      device_tree_url:
+        description: Device tree git URL
+        type: string
+        required: true
+      device_tree_branch:
+        description: Device tree branch
+        type: string
+        required: true
+      device_path:
+        description: "Device tree path inside the source tree (e.g. device/xiaomi/agate)"
+        type: string
+        required: true
+      codename:
+        description: Device codename
+        type: string
+        required: true
+      lunch_combo:
+        description: "Lunch combo (empty = twrp_<codename>-eng)"
+        type: string
+        required: false
+        default: ""
+      build_target:
+        description: "Build target (recoveryimage | bootimage | vendorbootimage | ...)"
+        type: string
+        required: true
+        default: recoveryimage
+      pre_build_cmds:
+        description: "Shell commands run in the source root before lunch (exports, extra git clones)"
+        type: string
+        required: false
+        default: ""
+
+jobs:
+  build:
+    # Verify this label is still available; otherwise run the job inside an ubuntu:22.04 container.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      SRC: /home/runner/src
+      # Inputs are passed through env vars (never interpolated into scripts) to avoid shell injection.
+      RECOVERY: ${{ inputs.recovery }}
+      MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
+      MANIFEST_URL: ${{ inputs.manifest_url }}
+      DT_URL: ${{ inputs.device_tree_url }}
+      DT_BRANCH: ${{ inputs.device_tree_branch }}
+      DT_PATH: ${{ inputs.device_path }}
+      CODENAME: ${{ inputs.codename }}
+      LUNCH_COMBO: ${{ inputs.lunch_combo }}
+      BUILD_TARGET: ${{ inputs.build_target }}
+      PRE_BUILD_CMDS: ${{ inputs.pre_build_cmds }}
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git git-lfs gnupg flex bison build-essential zip unzip curl rsync \
+            zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses-dev \
+            x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils \
+            xsltproc fontconfig bc cpio lz4 python3 python-is-python3 ccache \
+            libssl-dev libncurses5
+
+          # Google's repo launcher
+          sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+            -o /usr/local/bin/repo
+          sudo chmod +x /usr/local/bin/repo
+
+          # repo and the OrangeFox sync script need a git identity
+          git config --global user.name "github-actions"
+          git config --global user.email "actions@users.noreply.github.com"
+          git config --global color.ui false
+          git lfs install
+
+      - name: Sync sources
+        run: |
+          set -euo pipefail
+          mkdir -p "$SRC"
+
+          case "$RECOVERY" in
+            twrp) URL="${MANIFEST_URL:-https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git}" ;;
+            pbrp) URL="${MANIFEST_URL:-https://github.com/PitchBlackRecoveryProject/manifest_pb.git}" ;;
+            shrp) URL="${MANIFEST_URL:-https://github.com/SHRP/manifest.git}" ;;
+            ofox) URL="${MANIFEST_URL:-https://gitlab.com/OrangeFox/sync.git}" ;;
+            aera) URL="${MANIFEST_URL:?manifest_url is required for aera}" ;;
+            *)    echo "Unknown recovery: $RECOVERY"; exit 1 ;;
+          esac
+
+          if [ "$RECOVERY" = "ofox" ]; then
+            # OrangeFox ships its own sync script; it expects "12.1", not "fox_12.1"
+            git clone --depth=1 "$URL" "$HOME/fox_sync"
+            cd "$HOME/fox_sync"
+            ./orangefox_sync.sh --branch "${MANIFEST_BRANCH#fox_}" --path "$SRC"
+          else
+            cd "$SRC"
+            repo init --depth=1 -u "$URL" -b "$MANIFEST_BRANCH"
+            repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags
+          fi
+
+      - name: Clone device tree
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b "$DT_BRANCH" "$DT_URL" "$SRC/$DT_PATH"
+
+      - name: Build
+        # Custom shell without -e: envsetup.sh/lunch return non-zero in harmless cases.
+        # Failures are checked explicitly below.
+        shell: bash {0}
+        run: |
+          cd "$SRC" || exit 1
+
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          case "$RECOVERY" in
+            ofox) export FOX_BUILD_DEVICE="$CODENAME" ;;
+            aera) export AERA_BUILD_DEVICE="$CODENAME" ;;  # must be set before envsetup
+          esac
+
+          # User hook (extra exports, extra git clones). Only collaborators with
+          # write access can trigger this workflow.
+          if [ -n "$PRE_BUILD_CMDS" ]; then
+            eval "$PRE_BUILD_CMDS" || { echo "pre_build_cmds failed"; exit 1; }
+          fi
+
+          source build/envsetup.sh
+          lunch "${LUNCH_COMBO:-twrp_${CODENAME}-eng}"
+          [ -n "${TARGET_PRODUCT:-}" ] || { echo "lunch failed"; exit 1; }
+
+          # mka is not defined in every tree; fall back to m
+          type mka >/dev/null 2>&1 || mka() { m -j"$(nproc)" "$@"; }
+
+          if [ "$RECOVERY" = "ofox" ]; then
+            mka adbd "$BUILD_TARGET"
+          else
+            mka "$BUILD_TARGET"
+          fi
+          exit $?
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          OUT="$SRC/out/target/product/$CODENAME"
+          mkdir -p "$HOME/artifacts"
+          find "$OUT" -maxdepth 1 -type f \
+            \( -name 'recovery.img' -o -name 'boot.img' -o -name 'vendor_boot.img' -o -iname '*.zip' \) \
+            -exec cp -v {} "$HOME/artifacts/" \;
+          cd "$HOME/artifacts"
+          ls -1 | grep -q . || { echo "No artifacts found in $OUT"; exit 1; }
+          sha256sum -- * | tee SHA256SUMS
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.recovery }}-${{ inputs.codename }}-${{ github.run_number }}
+          path: /home/runner/artifacts/*
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            /home/runner/src/out/error.log
+            /home/runner/src/out/verbose.log.gz
+          if-no-files-found: ignore
