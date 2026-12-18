@@ -36,7 +36,7 @@ on:
         type: string
         required: true
       lunch_combo:
-        description: "Lunch combo (empty = twrp_<codename>-eng; -bp2a-eng is tried as fallback)"
+        description: "Lunch combo (empty = auto-detect the product from the device tree)"
         type: string
         required: false
         default: ""
@@ -250,6 +250,9 @@ jobs:
             ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-
 
       - name: 🛠️ Build recovery
+        id: build
+        env:
+          DEVICE_PATH: ${{ steps.sync.outputs.device_path }}
         shell: bash {0}
         run: |
           set -o pipefail
@@ -291,16 +294,49 @@ jobs:
 
           source build/envsetup.sh || { echo "::error::envsetup.sh failed"; exit 1; }
 
-          COMBO="${LUNCH_COMBO:-twrp_${CODENAME}-eng}"
-          echo "lunch: $COMBO"
-          lunch "$COMBO" || {
+          PRODUCT_MK="$SRC/$DEVICE_PATH/AndroidProducts.mk"
+          DETECTED=""
+          if [ -f "$PRODUCT_MK" ]; then
+            DETECTED="$(grep -E '^[[:space:]]*[A-Za-z0-9_-]+-eng([[:space:]]|$)' "$PRODUCT_MK" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+          fi
+
+          CANDIDATES=()
+          [ -n "$LUNCH_COMBO" ] && CANDIDATES+=("$LUNCH_COMBO")
+          [ -n "$DETECTED" ] && CANDIDATES+=("$DETECTED")
+          CANDIDATES+=("omni_${CODENAME}-eng" "twrp_${CODENAME}-eng" "${CODENAME}-eng")
+
+          SELECTED=""
+          SEEN=""
+          for COMBO in "${CANDIDATES[@]}"; do
+            case " $SEEN " in *" $COMBO "*) continue ;; esac
+            SEEN="$SEEN $COMBO"
+            unset TARGET_PRODUCT TARGET_DEVICE TARGET_RELEASE 2>/dev/null || true
+            echo "lunch: $COMBO"
+            if lunch "$COMBO" && [ -n "${TARGET_PRODUCT:-}" ]; then
+              SELECTED="$COMBO"
+              break
+            fi
             case "$COMBO" in
-              *-eng) echo "Retrying with: ${COMBO%-eng}-bp2a-eng"; lunch "${COMBO%-eng}-bp2a-eng" || true ;;
-              *) true ;;
+              *-eng)
+                ALT="${COMBO%-eng}-bp2a-eng"
+                case " $SEEN " in
+                  *" $ALT "*) ;;
+                  *)
+                    SEEN="$SEEN $ALT"
+                    unset TARGET_PRODUCT TARGET_DEVICE TARGET_RELEASE 2>/dev/null || true
+                    echo "lunch: $ALT"
+                    if lunch "$ALT" && [ -n "${TARGET_PRODUCT:-}" ]; then
+                      SELECTED="$ALT"
+                      break
+                    fi
+                  ;;
+                esac
+              ;;
             esac
-          }
-          [ -n "${TARGET_PRODUCT:-}" ] || { echo "::error::lunch failed ($COMBO)"; exit 1; }
+          done
+          [ -n "$SELECTED" ] || { echo "::error::lunch failed (tried: ${CANDIDATES[*]})"; exit 1; }
           echo "TARGET_PRODUCT=$TARGET_PRODUCT"
+          echo "combo=$SELECTED" >> "$GITHUB_OUTPUT"
 
           JOBS="$(nproc --all)"
           if ! type mka >/dev/null 2>&1; then
@@ -367,7 +403,7 @@ jobs:
             echo "| Recovery | \`${{ inputs.recovery }}\` |"
             echo "| Manifest | \`${{ steps.sync.outputs.branch }}\` (\`${{ inputs.manifest_url }}\`) |"
             echo "| Codename | \`${{ inputs.codename }}\` |"
-            echo "| Lunch | \`${{ inputs.lunch_combo }}\` |"
+            echo "| Lunch | \`${{ steps.build.outputs.combo }}\` |"
             echo "| Target | \`${{ inputs.build_target }}\` |"
             echo "| JDK | \`${{ steps.sync.outputs.java }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
