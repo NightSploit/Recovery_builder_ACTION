@@ -27,9 +27,10 @@ on:
         type: string
         required: true
       device_path:
-        description: "Path inside the source tree (e.g. device/xiaomi/agate)"
+        description: "Path inside the source tree"
         type: string
         required: true
+        default: device/
       codename:
         description: "Device codename"
         type: string
@@ -40,28 +41,18 @@ on:
         required: false
         default: ""
       build_target:
-        description: "Make target (recoveryimage | bootimage | vendorbootimage)"
-        type: string
-        required: true
-        default: recoveryimage
-      java_version:
-        description: "JDK (auto = 17 for 14/16 branches, 11 otherwise)"
+        description: Make target to build
         type: choice
         required: true
-        default: auto
-        options: [auto, 11, 17]
+        default: recoveryimage
+        options: [recoveryimage, bootimage, vendorbootimage]
       use_ccache:
         description: Enable persistent ccache
         type: boolean
         required: false
         default: true
-      allow_missing_dependencies:
-        description: ALLOW_MISSING_DEPENDENCIES (true = tolerate incomplete trees)
-        type: boolean
-        required: false
-        default: true
       pre_build_cmds:
-        description: Extra commands before lunch (exports, extra clones)
+        description: Extra commands before lunch
         type: string
         required: false
         default: ""
@@ -85,8 +76,6 @@ jobs:
       CODENAME: ${{ inputs.codename }}
       LUNCH_COMBO: ${{ inputs.lunch_combo }}
       BUILD_TARGET: ${{ inputs.build_target }}
-      JAVA_VERSION: ${{ inputs.java_version }}
-      ALLOW_MISSING: ${{ inputs.allow_missing_dependencies }}
       PRE_BUILD_CMDS: ${{ inputs.pre_build_cmds }}
 
     steps:
@@ -96,7 +85,7 @@ jobs:
           echo "::error::Only the repository owner can run this workflow."
           exit 1
 
-      - name: Free disk space
+      - name: 🚮 Clean-up
         run: |
           df -h /
           sudo rm -rf \
@@ -122,8 +111,7 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Configure 12 GB swap
-        # Public runner has 16 GB RAM: repo sync + Soong can exhaust it.
+      - name: 💾 Swap Space
         run: |
           sudo swapoff -a || true
           sudo fallocate -l 12G /mnt/build_swapfile
@@ -132,7 +120,7 @@ jobs:
           sudo swapon /mnt/build_swapfile
           free -h
 
-      - name: Install dependencies and repo
+      - name: ⚙️ Build Environment
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
@@ -151,7 +139,7 @@ jobs:
           git config --global color.ui false
           git lfs install
 
-      - name: Sync sources
+      - name: 🔧 Set-up Manifest
         id: sync
         shell: bash
         run: |
@@ -165,6 +153,17 @@ jobs:
             echo "::error::device_path must be relative and must not contain '..': $DT_PATH"; exit 1; }
           [[ "$BUILD_TARGET" =~ ^[A-Za-z0-9_-]+$ ]] || {
             echo "::error::Invalid build_target: $BUILD_TARGET"; exit 1; }
+
+          # Normalize device_path: accept "xiaomi/agate", "xiaomi/",
+          # "device/xiaomi/" or the full "device/xiaomi/agate".
+          case "$DT_PATH" in
+            device/*/) DT_PATH="${DT_PATH}${CODENAME}" ;;
+            device/*)  ;;
+            */)        DT_PATH="device/${DT_PATH}${CODENAME}" ;;
+            *)         DT_PATH="device/${DT_PATH}" ;;
+          esac
+          [[ "$DT_PATH" =~ ^device/[^/]+/.+ ]] || {
+            echo "::error::device_path must resolve to device/<vendor>/<codename>: $DT_PATH"; exit 1; }
 
           # --- Verified defaults for each project ---
           case "$RECOVERY" in
@@ -187,7 +186,6 @@ jobs:
             *16*|*14*) JAVA="17" ;;
             *)         JAVA="11" ;;
           esac
-          [ "$JAVA_VERSION" = "auto" ] || JAVA="$JAVA_VERSION"
           if [ "$JAVA" = "17" ]; then
             export JAVA_HOME="${JAVA_HOME_17_X64:-/usr/lib/jvm/java-17-openjdk-amd64}"
           else
@@ -224,14 +222,17 @@ jobs:
           {
             echo "branch=$BRANCH"
             echo "java=$JAVA"
+            echo "device_path=$DT_PATH"
             echo "safe_codename=$SAFE_CODENAME"
           } >> "$GITHUB_OUTPUT"
           df -h /
 
-      - name: Clone device tree
+      - name: 📂 Clone Device Tree
+        env:
+          DEVICE_PATH: ${{ steps.sync.outputs.device_path }}
         run: |
           set -euo pipefail
-          DEST="$SRC/$DT_PATH"
+          DEST="$SRC/$DEVICE_PATH"
           mkdir -p "$(dirname "$DEST")"
           rm -rf "$DEST"
           git clone --depth=1 -b "$DT_BRANCH" "$DT_URL" "$DEST"
@@ -248,20 +249,14 @@ jobs:
             ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-${{ inputs.codename }}-
             ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-
 
-      - name: Build recovery
-        # No -e: envsetup.sh/lunch may return non-zero in harmless cases.
-        # Relevant failures are checked explicitly below.
+      - name: 🛠️ Build recovery
         shell: bash {0}
         run: |
-          set -uo pipefail
+          set -o pipefail
           cd "$SRC" || exit 1
           export LC_ALL=C
           export GOGC=40
           export GOMEMLIMIT=11GiB
-
-          if [ "$ALLOW_MISSING" = "true" ]; then
-            export ALLOW_MISSING_DEPENDENCIES=true
-          fi
 
           # Must be exported BEFORE envsetup.sh/lunch
           case "$RECOVERY" in
@@ -275,7 +270,7 @@ jobs:
           # User hook: run as a separate script instead of eval.
           if [ -n "$PRE_BUILD_CMDS" ]; then
             printf '%s\n' "$PRE_BUILD_CMDS" > "$RUNNER_TEMP/pre_build.sh"
-            bash -euo pipefail "$RUNNER_TEMP/pre_build.sh" || {
+            bash -eo pipefail "$RUNNER_TEMP/pre_build.sh" || {
               echo "::error::pre_build_cmds failed"; exit 1; }
           fi
 
@@ -342,7 +337,7 @@ jobs:
           ls -1 | grep -q . || { echo "::error::No artifacts found in $OUT"; exit 1; }
           sha256sum -- * | tee SHA256SUMS
 
-      - name: Upload artifacts
+      - name: 📤 Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.recovery }}-${{ steps.sync.outputs.safe_codename }}-${{ github.run_number }}
