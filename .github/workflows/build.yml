@@ -1,21 +1,20 @@
 name: Build Recovery
 
-# Manual trigger only. Every build is parametrized through workflow_dispatch inputs.
-# Place this file at .github/workflows/build-recovery.yml
 on:
   workflow_dispatch:
     inputs:
       recovery:
-        description: Recovery project
+        description: Recovery to build
         type: choice
         required: true
         options: [twrp, ofox, pbrp, shrp, aera]
       manifest_branch:
-        description: "Manifest branch (twrp: twrp-12.1 | ofox: 12.1 | pbrp: android-12.1 | shrp: see git ls-remote)"
+        description: "Manifest branch ('auto' uses the recommended one; e.g. twrp-12.1 / 12.1 / android-12.1 / shrp-12.1 / aera-16.0)"
         type: string
         required: true
+        default: auto
       manifest_url:
-        description: "Manifest/sync URL override (required for aera, optional for the others)"
+        description: "Manifest/sync URL override (empty = use the recovery default)"
         type: string
         required: false
         default: ""
@@ -28,39 +27,55 @@ on:
         type: string
         required: true
       device_path:
-        description: "Device tree path inside the source tree (e.g. device/xiaomi/agate)"
+        description: "Path inside the source tree (e.g. device/xiaomi/agate)"
         type: string
         required: true
       codename:
-        description: Device codename
+        description: "Device codename"
         type: string
         required: true
       lunch_combo:
-        description: "Lunch combo (empty = twrp_<codename>-eng)"
+        description: "Lunch combo (empty = twrp_<codename>-eng; -bp2a-eng is tried as fallback)"
         type: string
         required: false
         default: ""
       build_target:
-        description: "Build target (recoveryimage | bootimage | vendorbootimage | ...)"
+        description: "Make target (recoveryimage | bootimage | vendorbootimage)"
         type: string
         required: true
         default: recoveryimage
+      java_version:
+        description: "JDK (auto = 17 for 14/16 branches, 11 otherwise)"
+        type: choice
+        required: true
+        default: auto
+        options: [auto, 11, 17]
+      use_ccache:
+        description: Enable persistent ccache
+        type: boolean
+        required: false
+        default: true
+      allow_missing_dependencies:
+        description: ALLOW_MISSING_DEPENDENCIES (true = tolerate incomplete trees)
+        type: boolean
+        required: false
+        default: true
       pre_build_cmds:
-        description: "Shell commands run in the source root before lunch (exports, extra git clones)"
+        description: Extra commands before lunch (exports, extra clones)
         type: string
         required: false
         default: ""
 
+permissions:
+  contents: read
+  actions: write
+
 jobs:
   build:
-    # Verify this label is still available; otherwise run the job inside an ubuntu:22.04 container.
     runs-on: ubuntu-22.04
     timeout-minutes: 360
-    permissions:
-      contents: read
     env:
       SRC: /home/runner/src
-      # Inputs are passed through env vars (never interpolated into scripts) to avoid shell injection.
       RECOVERY: ${{ inputs.recovery }}
       MANIFEST_BRANCH: ${{ inputs.manifest_branch }}
       MANIFEST_URL: ${{ inputs.manifest_url }}
@@ -70,100 +85,249 @@ jobs:
       CODENAME: ${{ inputs.codename }}
       LUNCH_COMBO: ${{ inputs.lunch_combo }}
       BUILD_TARGET: ${{ inputs.build_target }}
+      JAVA_VERSION: ${{ inputs.java_version }}
+      ALLOW_MISSING: ${{ inputs.allow_missing_dependencies }}
       PRE_BUILD_CMDS: ${{ inputs.pre_build_cmds }}
 
     steps:
+      - name: Owner-only dispatch
+        if: github.event.repository.owner.login != github.event.sender.login
+        run: |
+          echo "::error::Only the repository owner can run this workflow."
+          exit 1
+
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune --all --force || true
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/julia* \
+            /usr/share/miniconda \
+            /usr/local/lib/node_modules \
+            /opt/microsoft \
+            /opt/az \
+            /usr/lib/google-cloud-sdk \
+            /usr/lib/firefox \
+            /usr/local/aws-cli \
+            /usr/local/aws-sam-cli
+          sudo docker system prune -af 2>/dev/null || true
+          sudo apt-get clean
           df -h /
 
-      - name: Install build dependencies
+      - name: Configure 12 GB swap
+        # Public runner has 16 GB RAM: repo sync + Soong can exhaust it.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            git git-lfs gnupg flex bison build-essential zip unzip curl rsync \
-            zlib1g-dev gcc-multilib g++-multilib libc6-dev-i386 lib32ncurses-dev \
-            x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev libxml2-utils \
-            xsltproc fontconfig bc cpio lz4 python3 python-is-python3 ccache \
-            libssl-dev libncurses5
+          sudo swapoff -a || true
+          sudo fallocate -l 12G /mnt/build_swapfile
+          sudo chmod 600 /mnt/build_swapfile
+          sudo mkswap /mnt/build_swapfile
+          sudo swapon /mnt/build_swapfile
+          free -h
 
-          # Google's repo launcher
+      - name: Install dependencies and repo
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git git-lfs gnupg \
+            gperf imagemagick lib32ncurses5-dev lib32z1-dev liblz4-tool \
+            libncurses5 libncurses5-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush python-is-python3 rsync schedtool squashfs-tools \
+            xsltproc zip zlib1g-dev
+
           sudo curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
             -o /usr/local/bin/repo
           sudo chmod +x /usr/local/bin/repo
 
-          # repo and the OrangeFox sync script need a git identity
           git config --global user.name "github-actions"
           git config --global user.email "actions@users.noreply.github.com"
           git config --global color.ui false
           git lfs install
 
       - name: Sync sources
+        id: sync
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$SRC"
 
+          # --- Input validation ---
+          [[ "$CODENAME" =~ ^[A-Za-z0-9_-]+$ ]] || {
+            echo "::error::Invalid codename: $CODENAME"; exit 1; }
+          [[ "$DT_PATH" != /* && "$DT_PATH" != *".."* ]] || {
+            echo "::error::device_path must be relative and must not contain '..': $DT_PATH"; exit 1; }
+          [[ "$BUILD_TARGET" =~ ^[A-Za-z0-9_-]+$ ]] || {
+            echo "::error::Invalid build_target: $BUILD_TARGET"; exit 1; }
+
+          # --- Verified defaults for each project ---
           case "$RECOVERY" in
-            twrp) URL="${MANIFEST_URL:-https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git}" ;;
-            pbrp) URL="${MANIFEST_URL:-https://github.com/PitchBlackRecoveryProject/manifest_pb.git}" ;;
-            shrp) URL="${MANIFEST_URL:-https://github.com/SHRP/manifest.git}" ;;
-            ofox) URL="${MANIFEST_URL:-https://gitlab.com/OrangeFox/sync.git}" ;;
-            aera) URL="${MANIFEST_URL:?manifest_url is required for aera}" ;;
-            *)    echo "Unknown recovery: $RECOVERY"; exit 1 ;;
+            twrp) DEFAULT_URL="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"; DEFAULT_BRANCH="twrp-12.1" ;;
+            ofox) DEFAULT_URL="https://gitlab.com/OrangeFox/sync.git";                                  DEFAULT_BRANCH="12.1" ;;
+            pbrp) DEFAULT_URL="https://github.com/PitchBlackRecoveryProject/manifest_pb.git";            DEFAULT_BRANCH="android-12.1" ;;
+            shrp) DEFAULT_URL="https://github.com/SHRP/manifest.git";                                   DEFAULT_BRANCH="shrp-12.1" ;;
+            aera) DEFAULT_URL="https://github.com/AERA-Recovery/android_manifest.git";                  DEFAULT_BRANCH="aera-16.0" ;;
+            *) echo "::error::Unknown recovery: $RECOVERY"; exit 1 ;;
           esac
 
+          URL="${MANIFEST_URL:-$DEFAULT_URL}"
+          BRANCH="${MANIFEST_BRANCH:-auto}"
+          [ "$BRANCH" = "auto" ] && BRANCH="$DEFAULT_BRANCH"
+          # The OrangeFox script expects 12.1 / 14.1 / 16.0, not fox_12.1
+          FOX_BRANCH="${BRANCH#fox_}"
+
+          # --- JDK ---
+          case "$BRANCH" in
+            *16*|*14*) JAVA="17" ;;
+            *)         JAVA="11" ;;
+          esac
+          [ "$JAVA_VERSION" = "auto" ] || JAVA="$JAVA_VERSION"
+          if [ "$JAVA" = "17" ]; then
+            export JAVA_HOME="${JAVA_HOME_17_X64:-/usr/lib/jvm/java-17-openjdk-amd64}"
+          else
+            export JAVA_HOME="${JAVA_HOME_11_X64:-/usr/lib/jvm/java-11-openjdk-amd64}"
+          fi
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+
+          JOBS="$(nproc --all)"
+
           if [ "$RECOVERY" = "ofox" ]; then
-            # OrangeFox ships its own sync script; it expects "12.1", not "fox_12.1"
-            git clone --depth=1 "$URL" "$HOME/fox_sync"
-            cd "$HOME/fox_sync"
-            ./orangefox_sync.sh --branch "${MANIFEST_BRANCH#fox_}" --path "$SRC"
+            # OrangeFox uses its own script: it patches a minimal manifest and
+            # clones recovery/vendor projects separately. Requires an ABSOLUTE path.
+            git clone --depth=1 "$URL" "$RUNNER_TEMP/fox_sync"
+            cd "$RUNNER_TEMP/fox_sync"
+            ./orangefox_sync.sh --branch "$FOX_BRANCH" --path "$SRC"
+            [ -d "$SRC/bootable/recovery" ] || { echo "::error::Missing bootable/recovery"; exit 1; }
+            [ -d "$SRC/vendor/recovery" ]   || { echo "::error::Missing vendor/recovery"; exit 1; }
           else
             cd "$SRC"
-            repo init --depth=1 -u "$URL" -b "$MANIFEST_BRANCH"
-            repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags
+            repo init --depth=1 -u "$URL" -b "$BRANCH"
+            # Retry: repo sync often fails on transient network errors.
+            for attempt in 1 2 3; do
+              if repo sync -c -j"$JOBS" --force-sync --no-clone-bundle --no-tags --optimized-fetch; then
+                break
+              fi
+              [ "$attempt" -eq 3 ] && { echo "::error::repo sync failed after 3 attempts"; exit 1; }
+              echo "repo sync failed (attempt $attempt), retrying..."
+              sleep 10
+            done
           fi
+
+          SAFE_CODENAME="$(printf '%s' "$CODENAME" | tr -c 'A-Za-z0-9._-' '_')"
+          {
+            echo "branch=$BRANCH"
+            echo "java=$JAVA"
+            echo "safe_codename=$SAFE_CODENAME"
+          } >> "$GITHUB_OUTPUT"
+          df -h /
 
       - name: Clone device tree
         run: |
           set -euo pipefail
-          git clone --depth=1 -b "$DT_BRANCH" "$DT_URL" "$SRC/$DT_PATH"
+          DEST="$SRC/$DT_PATH"
+          mkdir -p "$(dirname "$DEST")"
+          rm -rf "$DEST"
+          git clone --depth=1 -b "$DT_BRANCH" "$DT_URL" "$DEST"
+          test -f "$DEST/BoardConfig.mk" || { echo "::error::BoardConfig.mk not found in $DEST"; exit 1; }
 
-      - name: Build
-        # Custom shell without -e: envsetup.sh/lunch return non-zero in harmless cases.
-        # Failures are checked explicitly below.
+      - name: Restore ccache
+        if: inputs.use_ccache == true
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.SRC }}/out/ccache
+          key: ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-${{ inputs.codename }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-${{ inputs.codename }}-
+            ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-
+
+      - name: Build recovery
+        # No -e: envsetup.sh/lunch may return non-zero in harmless cases.
+        # Relevant failures are checked explicitly below.
         shell: bash {0}
         run: |
+          set -uo pipefail
           cd "$SRC" || exit 1
-
-          export ALLOW_MISSING_DEPENDENCIES=true
           export LC_ALL=C
+          export GOGC=40
+          export GOMEMLIMIT=11GiB
+
+          if [ "$ALLOW_MISSING" = "true" ]; then
+            export ALLOW_MISSING_DEPENDENCIES=true
+          fi
+
+          # Must be exported BEFORE envsetup.sh/lunch
           case "$RECOVERY" in
             ofox) export FOX_BUILD_DEVICE="$CODENAME" ;;
-            aera) export AERA_BUILD_DEVICE="$CODENAME" ;;  # must be set before envsetup
+            aera) export AERA_BUILD_DEVICE="$CODENAME" ;;
+          esac
+          case "$BUILD_TARGET" in
+            *vendorboot*) [ "$RECOVERY" = "aera" ] && export AERA_VENDOR_BOOT_RECOVERY=1 ;;
           esac
 
-          # User hook (extra exports, extra git clones). Only collaborators with
-          # write access can trigger this workflow.
+          # User hook: run as a separate script instead of eval.
           if [ -n "$PRE_BUILD_CMDS" ]; then
-            eval "$PRE_BUILD_CMDS" || { echo "pre_build_cmds failed"; exit 1; }
+            printf '%s\n' "$PRE_BUILD_CMDS" > "$RUNNER_TEMP/pre_build.sh"
+            bash -euo pipefail "$RUNNER_TEMP/pre_build.sh" || {
+              echo "::error::pre_build_cmds failed"; exit 1; }
           fi
 
-          source build/envsetup.sh
-          lunch "${LUNCH_COMBO:-twrp_${CODENAME}-eng}"
-          [ -n "${TARGET_PRODUCT:-}" ] || { echo "lunch failed"; exit 1; }
+          if [ "${{ inputs.use_ccache }}" = "true" ]; then
+            export CCACHE_DIR="$SRC/out/ccache"
+            mkdir -p "$CCACHE_DIR"
+            export USE_CCACHE=1
+            export CCACHE_EXEC=/usr/bin/ccache
+            export CCACHE_MAXSIZE=3G
+            export CCACHE_COMPRESS=1
+            export CCACHE_COMPRESSLEVEL=6
+            export CCACHE_NOHASH_DIR=1
+            export CCACHE_COMPILERCHECK=content
+            export CCACHE_BASEDIR="$(readlink -f "$SRC")"
+            ccache -M 3G
+            ccache -z
+          fi
 
-          # mka is not defined in every tree; fall back to m
-          type mka >/dev/null 2>&1 || mka() { m -j"$(nproc)" "$@"; }
+          source build/envsetup.sh || { echo "::error::envsetup.sh failed"; exit 1; }
+
+          COMBO="${LUNCH_COMBO:-twrp_${CODENAME}-eng}"
+          echo "lunch: $COMBO"
+          lunch "$COMBO" || {
+            case "$COMBO" in
+              *-eng) echo "Retrying with: ${COMBO%-eng}-bp2a-eng"; lunch "${COMBO%-eng}-bp2a-eng" || true ;;
+              *) true ;;
+            esac
+          }
+          [ -n "${TARGET_PRODUCT:-}" ] || { echo "::error::lunch failed ($COMBO)"; exit 1; }
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT"
+
+          JOBS="$(nproc --all)"
+          if ! type mka >/dev/null 2>&1; then
+            mka() { m -j"$JOBS" "$@"; }
+          fi
 
           if [ "$RECOVERY" = "ofox" ]; then
-            mka adbd "$BUILD_TARGET"
+            mka adbd "$BUILD_TARGET" -j"$JOBS"
           else
-            mka "$BUILD_TARGET"
+            mka "$BUILD_TARGET" -j"$JOBS"
           fi
-          exit $?
+          STATUS=$?
+          [ "${{ inputs.use_ccache }}" = "true" ] && ccache -s || true
+          exit "$STATUS"
+
+      - name: Save ccache (even when the build fails)
+        if: always() && inputs.use_ccache == true && steps.sync.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.SRC }}/out/ccache
+          key: ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-${{ inputs.codename }}-${{ github.run_id }}
 
       - name: Collect artifacts
         run: |
@@ -171,18 +335,20 @@ jobs:
           OUT="$SRC/out/target/product/$CODENAME"
           mkdir -p "$HOME/artifacts"
           find "$OUT" -maxdepth 1 -type f \
-            \( -name 'recovery.img' -o -name 'boot.img' -o -name 'vendor_boot.img' -o -iname '*.zip' \) \
+            \( -name 'recovery.img' -o -name 'boot.img' -o -name 'vendor_boot.img' \
+               -o -name 'init_boot.img' -o -iname '*.zip' \) \
             -exec cp -v {} "$HOME/artifacts/" \;
           cd "$HOME/artifacts"
-          ls -1 | grep -q . || { echo "No artifacts found in $OUT"; exit 1; }
+          ls -1 | grep -q . || { echo "::error::No artifacts found in $OUT"; exit 1; }
           sha256sum -- * | tee SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.recovery }}-${{ inputs.codename }}-${{ github.run_number }}
+          name: ${{ inputs.recovery }}-${{ steps.sync.outputs.safe_codename }}-${{ github.run_number }}
           path: /home/runner/artifacts/*
           if-no-files-found: error
+          retention-days: 14
 
       - name: Upload build logs on failure
         if: failure()
@@ -192,4 +358,21 @@ jobs:
           path: |
             /home/runner/src/out/error.log
             /home/runner/src/out/verbose.log.gz
+            /home/runner/src/out/soong.log
           if-no-files-found: ignore
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Build recovery"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Recovery | \`${{ inputs.recovery }}\` |"
+            echo "| Manifest | \`${{ steps.sync.outputs.branch }}\` (\`${{ inputs.manifest_url }}\`) |"
+            echo "| Codename | \`${{ inputs.codename }}\` |"
+            echo "| Lunch | \`${{ inputs.lunch_combo }}\` |"
+            echo "| Target | \`${{ inputs.build_target }}\` |"
+            echo "| JDK | \`${{ steps.sync.outputs.java }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
