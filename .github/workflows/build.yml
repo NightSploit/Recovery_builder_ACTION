@@ -228,6 +228,7 @@ jobs:
           df -h /
 
       - name: 📂 Clone Device Tree
+        id: clone
         env:
           DEVICE_PATH: ${{ steps.sync.outputs.device_path }}
         run: |
@@ -237,6 +238,21 @@ jobs:
           rm -rf "$DEST"
           git clone --depth=1 -b "$DT_BRANCH" "$DT_URL" "$DEST"
           test -f "$DEST/BoardConfig.mk" || { echo "::error::BoardConfig.mk not found in $DEST"; exit 1; }
+
+          # AOSP's board_config.mk only finds BoardConfig.mk in a directory whose
+          # name is EXACTLY $(TARGET_DEVICE) (= PRODUCT_DEVICE, case-sensitive).
+          # Read PRODUCT_DEVICE from the tree and rename the folder to match.
+          PD="$(grep -hE '^[[:space:]]*PRODUCT_DEVICE[[:space:]]*[:?]?=' "$DEST"/*.mk 2>/dev/null \
+                | head -n1 | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]#].*$//' || true)"
+          [ -n "$PD" ] || PD="$CODENAME"
+          echo "PRODUCT_DEVICE=$PD"
+          NEW="$(dirname "$DEST")/$PD"
+          if [ "$DEST" != "$NEW" ]; then
+            echo "Renaming $DEST -> $NEW (must match PRODUCT_DEVICE)"
+            rm -rf "$NEW"; mv "$DEST" "$NEW"
+          fi
+          echo "device_path=${DEVICE_PATH%/*}/$PD" >> "$GITHUB_OUTPUT"
+          echo "product_device=$PD" >> "$GITHUB_OUTPUT"
 
       - name: Restore ccache
         if: inputs.use_ccache == true
@@ -252,7 +268,7 @@ jobs:
       - name: 🛠️ Build recovery
         id: build
         env:
-          DEVICE_PATH: ${{ steps.sync.outputs.device_path }}
+          DEVICE_PATH: ${{ steps.clone.outputs.device_path }}
         shell: bash {0}
         run: |
           set -o pipefail
@@ -297,7 +313,7 @@ jobs:
           PRODUCT_MK="$SRC/$DEVICE_PATH/AndroidProducts.mk"
           DETECTED=""
           if [ -f "$PRODUCT_MK" ]; then
-            DETECTED="$(grep -E '^[[:space:]]*[A-Za-z0-9_-]+-eng([[:space:]]|$)' "$PRODUCT_MK" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+            DETECTED="$(grep -E '^[[:space:]]*[A-Za-z0-9_-]+-eng([[:space:]]|$)' "$PRODUCT_MK" 2>/dev/null | head -n1 | tr -d '[:space:]\\\\' || true)"
           fi
 
           CANDIDATES=()
@@ -337,6 +353,7 @@ jobs:
           [ -n "$SELECTED" ] || { echo "::error::lunch failed (tried: ${CANDIDATES[*]})"; exit 1; }
           echo "TARGET_PRODUCT=$TARGET_PRODUCT"
           echo "combo=$SELECTED" >> "$GITHUB_OUTPUT"
+          echo "out_device=${TARGET_DEVICE:-$CODENAME}" >> "$GITHUB_OUTPUT"
 
           JOBS="$(nproc --all)"
           if ! type mka >/dev/null 2>&1; then
@@ -361,9 +378,11 @@ jobs:
           key: ccache-${{ inputs.recovery }}-${{ steps.sync.outputs.branch }}-${{ inputs.codename }}-${{ github.run_id }}
 
       - name: Collect artifacts
+        env:
+          OUT_DEVICE: ${{ steps.build.outputs.out_device }}
         run: |
           set -euo pipefail
-          OUT="$SRC/out/target/product/$CODENAME"
+          OUT="$SRC/out/target/product/${OUT_DEVICE:-$CODENAME}"
           mkdir -p "$HOME/artifacts"
           find "$OUT" -maxdepth 1 -type f \
             \( -name 'recovery.img' -o -name 'boot.img' -o -name 'vendor_boot.img' \
